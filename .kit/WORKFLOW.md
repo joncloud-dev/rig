@@ -2,7 +2,7 @@
 
 Open the workspace root and use the environment from `./project/rig shell`. Run commands without an interactive shell using `./project/rig shell -- <command>`. Application sources and reusable configuration belong under `project/`. Keep deliberate SDK edits in their own Git checkouts and record them when reporting a build.
 
-Use [From idea to first build](skills/first-build/SKILL.md) when starting or extending an application. Use [Understand and troubleshoot](skills/troubleshoot/SKILL.md) when following behavior through the code, generated configuration, or hardware.
+Use [From idea to verified build](skills/first-build/SKILL.md) when starting or extending an application. Use [Understand and troubleshoot](skills/troubleshoot/SKILL.md) when following behavior through the code, generated configuration, or hardware. Use [Flash and observe](skills/flash-and-observe/SKILL.md) for steps on connected hardware, [Add a custom board](skills/custom-board/SKILL.md) for boards outside the SDK, and [Update the SDK](skills/update-sdk/SKILL.md) to change the SDK release or revision.
 
 Use the board and constraints from the user's brief or project files. Ask about missing board details when they affect the next build or hardware action. Search the workspace's `nrf/`, `zephyr/`, and `modules/` before choosing code or Kconfig symbols. Nordic MCP is optional.
 

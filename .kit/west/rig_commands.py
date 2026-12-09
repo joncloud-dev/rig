@@ -79,6 +79,23 @@ def variants(root):
     return result
 
 
+def config_digest(root):
+    """Hash sample.yaml and the names of files CMake only discovers at configure time.
+
+    CMake tracks edits to overlays and fragments it already found, but not new,
+    renamed, or deleted ones, so a change to this set needs a pristine build.
+    """
+    project = root / "project"
+    digest = hashlib.sha256((project / "sample.yaml").read_bytes())
+    names = set()
+    for pattern in ("*.conf", "*.overlay", "boards/**/*", "config/**/*", "sysbuild/**/*"):
+        names.update(path.relative_to(project).as_posix()
+                     for path in project.glob(pattern) if path.is_file())
+    for name in sorted(names):
+        digest.update(b"\0" + name.encode())
+    return digest.hexdigest()
+
+
 def valid_board(board):
     return isinstance(board, str) and bool(re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", board)) and all(
         part not in (".", "..") for part in board.split("/")
@@ -259,11 +276,11 @@ class Build(RigCommand):
         lock_path = root / ".rig/build-locks" / board / (name + ".lock")
         with build_lock(lock_path, directory):
             summary_path = directory / "rig-summary.json"
-            sample_digest = hashlib.sha256((root / "project/sample.yaml").read_bytes()).hexdigest()
+            digest = config_digest(root)
             previous = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
             argv = ["west", "build", "-b", board, "-d", str(directory), "-T", f"project/{name}"]
             caches = cache_report(directory, root)
-            if caches and previous.get("sample_sha256") != sample_digest:
+            if caches and previous.get("config_sha256") != digest:
                 argv.extend(["-p", "always"])
             argv.append("project")
             code = 1
@@ -276,7 +293,7 @@ class Build(RigCommand):
             artifacts = sorted(directory.rglob("zephyr.bin")) if code == 0 else []
             summary = {
                 "variant": name, "board": board, "build_dir": str(directory.relative_to(root)),
-                "exit_code": code, "sample_sha256": sample_digest,
+                "exit_code": code, "config_sha256": digest,
                 "firmware_bytes": {str(path.relative_to(directory)): path.stat().st_size
                                    for path in artifacts},
             }

@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Bootstrap the workspace before the SDK's Python and west are available."""
+
+import argparse
+import configparser
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PROJECT = Path(__file__).resolve().parent
+ROOT = PROJECT.parent
+STATE = ROOT / ".rig"
+LOCKFILE = PROJECT / "kit.lock"
+MANIFEST = PROJECT / "west.yml"
+TOOLCHAIN_ENV = STATE / "toolchain.sh"
+ENV = STATE / "env.sh"
+
+
+def atomic_write(path, data):
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(data)
+    temp.replace(path)
+
+
+def write_json(path, value):
+    atomic_write(path, json.dumps(value, indent=2) + "\n")
+
+
+def run(command, *, capture=False, env=None):
+    print("+ " + shlex.join(map(str, command)), file=sys.stderr, flush=True)
+    return subprocess.run(
+        command, check=True, stdout=subprocess.PIPE if capture else None,
+        stdin=subprocess.DEVNULL, text=True, env=env,
+    ).stdout
+
+
+def manager(*args, capture=False):
+    env = os.environ.copy()
+    executable = env.get("RIG_HOST_NRFUTIL", "nrfutil")
+    if "RIG_HOST_NRFUTIL_HOME" in env:
+        host_home = env["RIG_HOST_NRFUTIL_HOME"]
+        if host_home:
+            env["NRFUTIL_HOME"] = host_home
+        else:
+            env.pop("NRFUTIL_HOME", None)
+    return run(
+        [executable, "--log-level=off", "--log-output=stdout", "sdk-manager", *args],
+        capture=capture, env=env,
+    )
+
+
+def seed_version(args):
+    if args.seed_release:
+        version = args.seed_release
+    else:
+        # Discover the seed from the template's nrf project. Managed Python
+        # validates the actual YAML after the SDK Manager bundle is loaded.
+        project = re.search(
+            r"^([ \t]*)-[ \t]+name:[ \t]*['\"]?nrf['\"]?[ \t]*(?:#.*)?\n"
+            r"((?:\1[ \t]+[^\n]*\n?)*)",
+            MANIFEST.read_text(), re.MULTILINE,
+        )
+        match = re.search(
+            r"^[ \t]*revision:[ \t]*['\"]?(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)['\"]?[ \t]*(?:#.*)?$",
+            project.group(2) if project else "", re.MULTILINE,
+        )
+        if not match:
+            raise ValueError("Specify --seed-release for a manifest without a release tag.")
+        version = match.group(1)
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError(f"Invalid SDK seed release {version!r}.")
+    return version
+
+
+def prepare_toolchain(args, existing, seed):
+    manager_version = manager("--version", capture=True).splitlines()[0]
+    selected = args.toolchain_path
+    if selected is None and existing and existing.get("toolchain_override"):
+        selected = Path(existing["toolchain_path"])
+    if selected:
+        selected = selected.resolve()
+        raw = manager("toolchain", "env", "--toolchain-path", str(selected),
+                      "--as-script", "sh", capture=True)
+    else:
+        export = ("toolchain", "env", "--ncs-version", seed, "--as-script", "sh")
+        try:
+            raw = manager(*export, capture=True)
+        except subprocess.CalledProcessError:
+            if args.offline:
+                raise ValueError(f"Could not load the cached toolchain for {seed}. "
+                                 "Install it with SDK Manager or use --toolchain-path.") from None
+            manager("toolchain", "install", "--ncs-version", seed)
+            raw = manager(*export, capture=True)
+
+    # The exported PATH starts with the SDK Manager bundle's bin directory.
+    path_line = next((line for line in raw.splitlines() if line.startswith("export PATH=")), "")
+    entries = shlex.split(path_line.removeprefix("export PATH="))
+    if not entries:
+        raise ValueError("The SDK Manager environment did not export a toolchain PATH.")
+    toolchain = selected or Path(entries[0].split(":")[0]).parent.resolve()
+    if not (toolchain / "bin/python3").is_file():
+        raise ValueError(f"No toolchain Python found under {toolchain}.")
+    if not selected:
+        raw = manager("toolchain", "env", "--toolchain-bundle-id", toolchain.name,
+                      "--as-script", "sh", capture=True)
+    return {
+        "sdk_manager": manager_version,
+        "toolchain_bundle_id": toolchain.name,
+        "toolchain_path": str(toolchain),
+        "toolchain_override": bool(selected),
+        "host": f"{platform.system()}-{platform.machine()}",
+        "workspace_root": str(ROOT),
+    }, raw
+
+
+def install_root():
+    configuration = json.loads(manager("config", "show", "--json", "--skip-overhead", capture=True))
+    configured = configuration["default"]["install_dir"]
+    if configured:
+        return Path(configured)
+    if platform.system() == "Darwin":
+        return Path("/opt/nordic/ncs")
+    return Path.home() / "ncs"
+
+
+def refresh_environment(raw):
+    atomic_write(TOOLCHAIN_ENV, raw)
+    zephyr = (ROOT / "zephyr").resolve()
+    # The Nordic toolchain includes its own nRF Util device command. Keep
+    # the host SDK Manager reachable when init is run from a rig shell.
+    host_nrfutil = os.environ.get("RIG_HOST_NRFUTIL") or shutil.which("nrfutil")
+    host_nrfutil_home = os.environ.get("RIG_HOST_NRFUTIL_HOME", os.environ.get("NRFUTIL_HOME", ""))
+    values = {
+        "RIG_WORKSPACE": ROOT,
+        "RIG_HOST_NRFUTIL": Path(host_nrfutil).absolute() if host_nrfutil else "nrfutil",
+        "RIG_HOST_NRFUTIL_HOME": host_nrfutil_home,
+        "ZEPHYR_BASE": zephyr,
+        "Zephyr_DIR": zephyr / "share/zephyr-package/cmake",
+    }
+    lines = [f". {shlex.quote(str(TOOLCHAIN_ENV))} || return 1", "unset WEST_CONFIG_LOCAL"]
+    lines += [f"export {key}={shlex.quote(str(value))}" for key, value in values.items()]
+    atomic_write(ENV, "\n".join(lines) + "\n")
+
+
+def run_bootstrap(metadata):
+    run(["/bin/sh", "-c", '. "$1" && shift && exec "$@"', "rig", TOOLCHAIN_ENV,
+         Path(metadata["toolchain_path"]) / "bin/python3", PROJECT / ".kit/bootstrap.py", ROOT])
+
+
+def init(args):
+    digest = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+    existing = json.loads(LOCKFILE.read_text()) if LOCKFILE.is_file() else {}
+    if (STATE / "publish.json").is_file():
+        metadata = json.loads((STATE / "setup.json").read_text())
+        if metadata["manifest_sha256"] != digest:
+            raise ValueError("Restore project/west.yml from the interrupted init, then rerun init.")
+        raw = TOOLCHAIN_ENV.read_text()
+        run_bootstrap(metadata)
+        refresh_environment(raw)
+        print(f"Workspace ready at {ROOT}")
+        return
+    version = existing["seed_release"] if existing and not args.seed_release else seed_version(args)
+    if existing and args.seed_release and version != existing["seed_release"]:
+        raise ValueError("This workspace already has a seed. Use a fresh workspace to change the seed.")
+    if existing and args.seed and args.seed.resolve() != Path(existing["seed_path"]):
+        raise ValueError("This workspace already has a seed. Use a fresh workspace to change the seed.")
+
+    if existing:
+        check_workspace()
+        if existing["manifest_sha256"] != digest:
+            print("project/west.yml changed since setup. Preserve local SDK work before "
+                  "running west update in the rig shell.", file=sys.stderr)
+        metadata, raw = prepare_toolchain(args, existing, version)
+        refresh_environment(raw)
+        write_json(LOCKFILE, {**existing, **metadata})
+        print(f"Workspace ready at {ROOT}")
+        return
+
+    seed = (args.seed or install_root() / version).resolve()
+    if not (seed / ".west/config").is_file():
+        if args.seed or args.offline:
+            raise ValueError(f"No west SDK seed at {seed}. Supply an installed seed with --seed.")
+        manager("install", version)
+    if not (seed / ".west/config").is_file():
+        raise ValueError(f"SDK Manager did not produce a west workspace at {seed}. Use --seed PATH.")
+    if ROOT == seed or ROOT.is_relative_to(seed) or seed.is_relative_to(ROOT):
+        raise ValueError("The SDK seed must be outside the new workspace.")
+    metadata, raw = prepare_toolchain(args, existing, version)
+    atomic_write(TOOLCHAIN_ENV, raw)
+    options = {**metadata, "seed_path": str(seed), "seed_release": version,
+               "manifest_sha256": digest, "offline": args.offline}
+    write_json(STATE / "setup.json", options)
+    run_bootstrap(metadata)
+    refresh_environment(raw)
+    print(f"Workspace ready at {ROOT}")
+
+
+def check_workspace():
+    configuration = configparser.ConfigParser(interpolation=None)
+    if not configuration.read(ROOT / ".west/config"):
+        raise ValueError("Missing workspace .west/config. Restore it or initialize a fresh workspace.")
+    if (configuration.get("manifest", "path", fallback=None) != "project"
+            or configuration.get("manifest", "file", fallback="west.yml") != "west.yml"):
+        raise ValueError("Workspace west is not configured to use project/west.yml.")
+    zephyr = ROOT / "zephyr"
+    if zephyr.is_symlink() or not (zephyr / "share/zephyr-package/cmake").is_dir():
+        raise ValueError("The workspace is missing its local Zephyr CMake package.")
+
+
+def shell(command):
+    if not LOCKFILE.is_file() or not ENV.is_file():
+        raise ValueError("Run ./project/rig init first.")
+    data = json.loads(LOCKFILE.read_text())
+    check_workspace()
+    if data.get("workspace_root") != str(ROOT):
+        raise ValueError("The cached environment belongs to another workspace path. Run ./project/rig init.")
+    if (data["host"] != f"{platform.system()}-{platform.machine()}"
+            or not (Path(data["toolchain_path"]) / "bin/python3").is_file()):
+        raise ValueError("The cached toolchain moved or the host changed. Run ./project/rig init.")
+    if command[:1] == ["--"]:
+        command = command[1:]
+    command = command or ["/bin/bash", "--noprofile", "--rcfile",
+                          str(PROJECT / ".kit/complete.bash"), "-i"]
+    os.chdir(ROOT)
+    print("+ " + shlex.join(command), file=sys.stderr, flush=True)
+    os.execv("/bin/sh", ["sh", "-c", '. "$1" && shift && exec "$@"', "rig", str(ENV), *command])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("init", help="Initialize or reopen the workspace")
+    setup.add_argument("--seed", type=Path, help="Path to an installed, clean west SDK workspace")
+    setup.add_argument("--seed-release", help="Release identity of the seed (defaults to the manifest tag)")
+    setup.add_argument("--toolchain-path", type=Path, help="Use an installed SDK Manager toolchain by path")
+    setup.add_argument("--offline", action="store_true", help="Require an installed seed and forbid Git fetches")
+    enter = commands.add_parser("shell", help="Open a workspace shell or run a command in its environment")
+    enter.add_argument("argv", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if PROJECT.name != "project":
+        raise ValueError("Place this template in a project/ directory inside a new workspace.")
+    if args.command == "shell":
+        shell(args.argv)
+        return
+    if ROOT.joinpath(".west").exists() and not LOCKFILE.is_file() and not (STATE / "publish.json").is_file():
+        raise ValueError(f"{ROOT} already has a west workspace. Use a new workspace root.")
+    STATE.mkdir(exist_ok=True)
+    with (STATE / "init.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another rig init is running in this workspace.") from None
+        init(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"rig: {error}", file=sys.stderr)
+        sys.exit(1)

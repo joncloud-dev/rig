@@ -1,0 +1,15 @@
+west-commands:
+  - file: .kit/west/rig_commands.py
+    commands:
+      - name: rig-doctor
+        class: Doctor
+        help: inspect SDK and toolchain paths, build caches, and connected hardware
+      - name: rig-build
+        class: Build
+        help: list or build the variants in project/sample.yaml
+      - name: rig-check
+        class: Check
+        help: build declared variants with Twister
+      - name: rig-logs
+        class: Logs
+        help: stream UART or SEGGER RTT output

@@ -7,3 +7,22 @@ Use [From idea to first build](skills/first-build/SKILL.md) when starting or ext
 Use the board and constraints from the user's brief or project files. Ask about missing board details when they affect the next build or hardware action. Search the workspace's `nrf/`, `zephyr/`, and `modules/` before choosing code or Kconfig symbols. Nordic MCP is optional.
 
 Name reusable build configurations `app.<board>.<purpose>` in `project/sample.yaml`. Put Kconfig fragments in `project/config/` and devicetree overlays in `project/boards/`. Run `west rig-build` to list variants, then `west rig-build <variant>` to build one. Run `west rig-check` after editing variants or shared configuration and before committing. Flash the selected output with `west flash -d <build-dir>` when hardware is ready.
+
+## Hardware actions
+
+Ask before flashing unless the user has already asked you to flash this build. Ask separately before `west flash --recover` or `--erase`: they erase the whole device, including stored settings, bonding data, and protection settings. If `west rig-doctor --json` lists more than one probe, ask which device to use and pass `--dev-id <serial>` to `west flash`.
+
+## Stopping
+
+Stop and ask when a board detail, credential, or hardware observation is missing and the next step depends on it. Stop and report when the same failure repeats after three changes.
+
+## Reporting
+
+End a build or investigation with these lines, leaving out any that do not apply:
+
+- **Variant and board:** the variant name and full board target.
+- **Command:** the exact build, flash, or log command.
+- **Result:** pass or fail, with the first error or the key log lines.
+- **Changed files:** paths under `project/`, and any SDK edits from `west diff`.
+- **Observed:** what the build output or hardware showed.
+- **Not yet verified:** what still needs a check, and how to do it.

@@ -170,6 +170,53 @@ def probes(root):
         return {"error": stderr.strip() if stderr else str(error)}
 
 
+NORDIC_MCP_HOST = "aidev.nordicsemi.com/mcp"
+
+
+def nordic_mcp(root):
+    """Find Nordic MCP in the coding clients' config files.
+
+    Sign-in, connectors added in a web account, and servers that an editor
+    extension configures at runtime are not visible here.
+    """
+    home = Path.home()
+    found = []
+
+    def text_has(label, path):
+        try:
+            if NORDIC_MCP_HOST in path.read_text(errors="replace"):
+                found.append({"client": label, "config": str(path)})
+        except OSError:
+            pass
+
+    claude = home / ".claude.json"
+    try:
+        settings = json.loads(claude.read_text())
+        scopes = {"user": settings.get("mcpServers") or {},
+                  "local": (settings.get("projects") or {}).get(str(root), {}).get("mcpServers") or {}}
+        for scope, servers in scopes.items():
+            if NORDIC_MCP_HOST in json.dumps(servers):
+                found.append({"client": f"Claude Code ({scope})", "config": str(claude)})
+    except (OSError, ValueError, AttributeError):
+        pass
+    codex = Path(os.environ.get("CODEX_HOME", home / ".codex"))
+    code_user = (home / "Library/Application Support/Code/User" if platform.system() == "Darwin"
+                 else home / ".config/Code/User")
+    for label, path in [
+        ("Claude Code (project)", root / ".mcp.json"),
+        ("Codex", codex / "config.toml"),
+        ("Codex (project)", root / ".codex/config.toml"),
+        ("VS Code", code_user / "mcp.json"),
+        ("VS Code (workspace)", root / ".vscode/mcp.json"),
+        ("Cursor", home / ".cursor/mcp.json"),
+        ("Cursor (workspace)", root / ".cursor/mcp.json"),
+        ("Windsurf", home / ".codeium/windsurf/mcp_config.json"),
+    ]:
+        text_has(label, path)
+    return {"url": "https://" + NORDIC_MCP_HOST, "configured_in": found,
+            "note": "Optional. Sign-in and web or extension-managed connectors are not checked."}
+
+
 class RigCommand(WestCommand):
     def __init__(self):
         super().__init__(self.command, self.help_text, self.help_text)
@@ -234,6 +281,7 @@ class Doctor(RigCommand):
             "toolchain": {"bundle": metadata["toolchain_bundle_id"], "path": metadata["toolchain_path"],
                           "available": toolchain_ok},
             "expected": expected_env, "environment": actual, "caches": list(caches.values()),
+            "nordic_mcp": nordic_mcp(root),
         }
         if not args.no_hardware:
             report.update(serial_ports=serial_ports(), probes=probes(root))

@@ -19,7 +19,7 @@ For a preinstalled SDK in another location, use `./project/rig init --seed /path
 
 The shell starts at the workspace root with the toolchain and workspace Zephyr paths exported. Start `codex` or `claude` there, or run a single command from outside the shell with `./project/rig shell -- west rig-doctor`. Generated setup state lives in `.rig/` and `project/kit.lock`. Edit the project's manifest to change its SDK dependency. The lock records the SDK seed, toolchain, and initially resolved revisions on this machine.
 
-[Optional Nordic MCP setup for supported clients](https://docs.nordicsemi.com/r/bundle/nordic-mcp/page/index.html)
+Nordic MCP is optional. It lets agents search Nordic documentation beyond the workspace, such as release notes, product specifications, and known issues, using a myNordic sign-in. In Claude Code, add it with `claude mcp add --transport http nordic-mcp https://aidev.nordicsemi.com/mcp` and run `/mcp` in a session to sign in. `west rig-doctor` reports which client configs include it. [Nordic MCP setup for other clients](https://docs.nordicsemi.com/r/bundle/nordic-mcp/page/user_guide.html)
 
 ## Build firmware
 

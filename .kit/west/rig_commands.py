@@ -7,7 +7,9 @@ import os
 import platform
 import re
 import shlex
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -153,21 +155,56 @@ def show_mismatches(caches):
 def serial_ports():
     from serial.tools.list_ports import comports
 
-    return [{"port": port.device, "description": port.description, "serial": port.serial_number}
+    return [{"port": port.device, "description": port.description, "serial": port.serial_number,
+             "manufacturer": port.manufacturer,
+             "vid": None if port.vid is None else f"{port.vid:04x}",
+             "pid": None if port.pid is None else f"{port.pid:04x}"}
             for port in sorted(comports())]
 
 
-def probes(root):
-    argv = ["nrfutil", "--log-level=off", "--log-output=stdout", "--json",
-            "--skip-overhead", "device", "list"]
+def list_tool(argv, root, parse):
     preview(argv)
     try:
         result = subprocess.run(argv, cwd=root, capture_output=True, stdin=subprocess.DEVNULL,
-                                text=True, timeout=10, check=True)
-        return json.loads(result.stdout)["devices"]
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError) as error:
+                                text=True, timeout=15, check=True)
+        return parse(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         stderr = getattr(error, "stderr", None)
         return {"error": stderr.strip() if stderr else str(error)}
+
+
+PROBE_RS_LINE = re.compile(r"^\[\d+\]:\s*(?P<name>.*?)\s*\(VID: (?P<vid>\w+), PID: (?P<pid>\w+)"
+                           r"(?:, Serial: (?P<serial>[^,)]+))?(?:, (?P<kind>[^)]+))?\)")
+
+
+def parse_probe_rs(text):
+    found = []
+    for line in text.splitlines():
+        match = PROBE_RS_LINE.match(line.strip())
+        if match:
+            probe = {key: value for key, value in match.groupdict().items() if value}
+            if "serial" in probe:
+                probe["dev_id"] = f"{probe['vid']}:{probe['pid']}:{probe['serial']}"
+            found.append(probe)
+    return found
+
+
+def probes(root):
+    """List debug probes with every probe tool on PATH, so non-Nordic probes show up too."""
+    report = {}
+    if shutil.which("nrfutil"):
+        report["nrfutil"] = list_tool(
+            ["nrfutil", "--log-level=off", "--log-output=stdout", "--json", "--skip-overhead",
+             "device", "list"], root, lambda text: json.loads(text)["devices"])
+    if shutil.which("pyocd"):
+        report["pyocd"] = list_tool(
+            ["pyocd", "json", "--probes"], root,
+            lambda text: [{key: board.get(key) for key in
+                           ("unique_id", "vendor_name", "product_name", "board_name", "target")}
+                          for board in json.loads(text)["boards"]])
+    if shutil.which("probe-rs"):
+        report["probe-rs"] = list_tool(["probe-rs", "list"], root, parse_probe_rs)
+    return report
 
 
 NORDIC_MCP_HOST = "aidev.nordicsemi.com/mcp"
@@ -388,14 +425,18 @@ class Check(RigCommand):
 
 class Logs(RigCommand):
     command = "rig-logs"
-    help_text = "Stream UART or SEGGER RTT output"
+    help_text = "Stream UART or RTT output"
 
     def add_arguments(self, parser):
         parser.add_argument("transport", choices=("uart", "rtt"))
         parser.add_argument("--port", help="UART serial port")
         parser.add_argument("--baud", type=int, default=115200)
-        parser.add_argument("--device", help="SEGGER target device name")
-        parser.add_argument("--probe", help="SEGGER J-Link serial number")
+        parser.add_argument("-d", "--build-dir", type=Path,
+                            help="Read RTT through west rtt with this build's runner")
+        parser.add_argument("-r", "--runner", help="West runner for RTT, such as jlink, pyocd, or openocd")
+        parser.add_argument("--dev-id", help="Probe identifier passed to the west runner")
+        parser.add_argument("--device", help="SEGGER target device name, for JLinkRTTLogger")
+        parser.add_argument("--probe", help="SEGGER J-Link serial number, for JLinkRTTLogger")
         parser.add_argument("--channel", type=int, default=0, help="RTT channel")
         parser.add_argument("--speed", type=int, default=4000, help="SWD clock in kHz")
         parser.add_argument("--duration", type=float,
@@ -449,9 +490,56 @@ class Logs(RigCommand):
                     self.record(args, port, 0, data)
         return 0
 
+    def west_rtt(self, args, root):
+        directory = (root / args.build_dir).resolve()
+        if not directory.is_relative_to(root) or not directory.is_dir():
+            raise ValueError("--build-dir must be an existing build directory inside the workspace.")
+        argv = ["west", "rtt", "-d", str(directory), "--no-rebuild"]
+        if args.runner:
+            argv += ["-r", args.runner]
+        if args.dev_id:
+            argv += ["--dev-id", args.dev_id]
+        preview(argv)
+        # west rtt reads stdin for interactive input; keep it open and unused.
+        process = subprocess.Popen(argv, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=sys.stderr, start_new_session=True)
+        device = args.dev_id or args.runner or "west-rtt"
+        buffer = b""
+        try:
+            while not self.done(args):
+                ready, _, _ = select.select([process.stdout], [], [], 0.2)
+                if ready:
+                    data = os.read(process.stdout.fileno(), 65536)
+                    if not data:
+                        break
+                    buffer += data
+                    while b"\n" in buffer and not self.done(args):
+                        line, buffer = buffer.split(b"\n", 1)
+                        self.record(args, device, 0, line)
+                elif process.poll() is not None:
+                    break
+            if buffer.strip() and not self.done(args):
+                self.record(args, device, 0, buffer)
+            if self.done(args):
+                return 0
+            return process.wait()
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+
     def rtt(self, args, root):
+        if args.build_dir:
+            if args.device or args.probe:
+                raise ValueError("Use --build-dir with --runner and --dev-id, or --device with --probe, not both.")
+            return self.west_rtt(args, root)
         if not args.device or not args.probe:
-            raise ValueError("Supply --device and --probe for RTT. Run west rig-doctor to list probes.")
+            raise ValueError("Supply --build-dir to read RTT through west rtt, or --device and --probe "
+                             "for JLinkRTTLogger. Run west rig-doctor to list probes.")
         if args.channel < 0 or args.speed <= 0:
             raise ValueError("RTT channel must be nonnegative and SWD speed must be positive.")
         logger = shutil.which("JLinkRTTLogger")

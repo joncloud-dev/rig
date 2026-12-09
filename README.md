@@ -38,7 +38,7 @@ For a direct CMake build from the rig shell, run `cmake -S project -B build/dire
 ```sh
 west rig-doctor
 west rig-logs uart --port /dev/cu.usbmodem123 --baud 115200
-west rig-logs rtt --device <segger-device> --probe <jlink-serial> --channel 0
+west rig-logs rtt -d <build-dir> -r <runner> --dev-id <probe-id>
 ```
 
-RTT requires SEGGER J-Link tools on PATH. `rig-logs` streams until interrupted; add `--duration <seconds>` or `--lines <n>` to stop on its own. The four west extensions support `--json`.
+Flash and debug with any west runner the board supports, such as `jlink`, `nrfutil`, `pyocd`, `openocd`, or `probe-rs`. `west rig-doctor` lists probes from nrfutil, pyOCD, and probe-rs when they are installed. `rig-logs rtt -d` reads RTT through `west rtt` with the `jlink`, `pyocd`, or `openocd` runner; `--device` and `--probe` use SEGGER's JLinkRTTLogger instead. `rig-logs` streams until interrupted; add `--duration <seconds>` or `--lines <n>` to stop on its own. The four west extensions support `--json`.

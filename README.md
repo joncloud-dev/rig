@@ -41,4 +41,4 @@ west rig-logs uart --port /dev/cu.usbmodem123 --baud 115200
 west rig-logs rtt --device <segger-device> --probe <jlink-serial> --channel 0
 ```
 
-RTT requires SEGGER J-Link tools on PATH. The four west extensions support `--json`.
+RTT requires SEGGER J-Link tools on PATH. `rig-logs` streams until interrupted; add `--duration <seconds>` or `--lines <n>` to stop on its own. The four west extensions support `--json`.

@@ -333,14 +333,32 @@ class Logs(RigCommand):
         parser.add_argument("--probe", help="SEGGER J-Link serial number")
         parser.add_argument("--channel", type=int, default=0, help="RTT channel")
         parser.add_argument("--speed", type=int, default=4000, help="SWD clock in kHz")
+        parser.add_argument("--duration", type=float,
+                            help="Stop after this many seconds instead of streaming until interrupted")
+        parser.add_argument("--lines", type=int, help="Stop after this many lines")
 
     def execute(self, args, root):
+        if args.duration is not None and args.duration <= 0:
+            raise ValueError("--duration must be positive.")
+        if args.lines is not None and args.lines <= 0:
+            raise ValueError("--lines must be positive.")
+        self.count = 0
+        self.deadline = None if args.duration is None else time.monotonic() + args.duration
         if args.transport == "uart":
-            return self.uart(args)
-        return self.rtt(args, root)
+            code = self.uart(args)
+        else:
+            code = self.rtt(args, root)
+        if self.count == 0 and self.done(args):
+            print("No output received before the limit.", file=sys.stderr, flush=True)
+        return code
+
+    def done(self, args):
+        return ((self.deadline is not None and time.monotonic() >= self.deadline)
+                or (args.lines is not None and self.count >= args.lines))
 
     def record(self, args, device, channel, data):
         line = data.decode(errors="replace").rstrip("\r\n")
+        self.count += 1
         if args.json:
             emit({"transport": args.transport, "device": device, "channel": channel, "line": line}, True)
         else:
@@ -360,10 +378,11 @@ class Logs(RigCommand):
             raise ValueError("--baud must be positive.")
         print(f"Reading UART {port} at {args.baud} baud", file=sys.stderr, flush=True)
         with serial.Serial(port, args.baud, timeout=0.5) as connection:
-            while True:
+            while not self.done(args):
                 data = connection.read_until(size=65536)
                 if data:
                     self.record(args, port, 0, data)
+        return 0
 
     def rtt(self, args, root):
         if not args.device or not args.probe:
@@ -380,11 +399,11 @@ class Logs(RigCommand):
             preview(argv)
             process = subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=sys.stderr)
             try:
-                while not output.exists() and process.poll() is None:
+                while not output.exists() and process.poll() is None and not self.done(args):
                     time.sleep(0.1)
                 if output.exists():
                     with output.open("rb") as stream:
-                        while True:
+                        while not self.done(args):
                             data = stream.readline(65536)
                             if data:
                                 self.record(args, args.probe, args.channel, data)
@@ -392,6 +411,8 @@ class Logs(RigCommand):
                                 break
                             else:
                                 time.sleep(0.1)
+                if self.done(args):
+                    return 0
                 return process.wait()
             finally:
                 if process.poll() is None:
